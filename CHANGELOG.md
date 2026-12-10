@@ -1,5 +1,8 @@
 # Registro de cambios
 
+## [Sin publicar] - 2026-12-09
+- Nueva opción `[color] idle_color` (`"#rrggbb"`, vacía por defecto): en reposo, sin audio, el anillo y las mallas 3D se mezclan hacia ese color atenuado (×0,55) en lugar del gris fijo. Pensada para que otro programa (por ejemplo, un tema que cambia con la hora) tiña el visualizador; se recarga en vivo como el resto de `config.toml`.
+
 ## [1.1.0] - 2026-11-24
 - Optimización de CPU en mallas 3D plexus (caché de geometría estática, cálculo aislado para electrones del átomo, empaquetado vectorizado con NumPy y reutilización de proyección para el eco) y vectorización matricial de bandas FFT estéreo en `AudioEngine`.
 - Optimización del shader 2D (`ncs_ring.frag`): eliminación de cálculo muerto (`atan`), reutilización del muestreo SDF para el eco, recorte temprano por radio máximo, rotación de constelación precalculada en CPU y modos ligeros para constelación y halos.

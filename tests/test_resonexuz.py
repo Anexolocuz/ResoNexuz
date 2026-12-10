@@ -16,6 +16,18 @@ from resonexuz import audio_engine, config, shapes, web_ui
 
 
 class TestResoNexuz(unittest.TestCase):
+    def test_idle_color(self) -> None:
+        from resonexuz import renderer
+        self.assertEqual(renderer._idle_rgb(""), (0.19, 0.20, 0.235))       # vacío = gris de siempre
+        self.assertEqual(renderer._idle_rgb("no-es-hex"), (0.19, 0.20, 0.235))
+        r, g, b = renderer._idle_rgb("#4fc1a6")                            # se atenúa a 0,55
+        self.assertAlmostEqual(r, 0x4F / 255 * 0.55)
+        self.assertAlmostEqual(g, 0xC1 / 255 * 0.55)
+        self.assertAlmostEqual(b, 0xA6 / 255 * 0.55)
+        self.assertEqual(config.DEFAULTS["color"]["idle_color"], "")
+        self.assertIn('idle_color = "#4fc1a6"', config.serialize_toml(
+            {**config.DEFAULTS, "color": {**config.DEFAULTS["color"], "idle_color": "#4fc1a6"}}))
+
     def test_config_and_user_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             old = os.environ.get("RESONEXUZ_CONFIG_DIR")

@@ -82,6 +82,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "peaks": {"primary_ratio": 1.32, "secondary_ratio": 1.45},
     "color": {
         "harmony": "split_complementary",
+        "idle_color": "",
         "hue_smoothing": 0.035,
         "history_seconds": 5.0,
         "short_seconds": 20.0,
@@ -214,7 +215,8 @@ def serialize_toml(cfg: dict[str, dict[str, Any]]) -> str:
         f"short_influence = {c['short_influence']}\n"
         f"tempo_influence = {c['tempo_influence']}\n"
         f"tone_influence = {c['tone_influence']}\n"
-        f"hue_smoothing = {c['hue_smoothing']}\n\n"
+        f"hue_smoothing = {c['hue_smoothing']}\n"
+        f"idle_color = \"{c.get('idle_color', '')}\"\n\n"
         "[visual]\n"
         f"ring_size = {v['ring_size']}\n"
         f"ring_reactivity = {v['ring_reactivity']}\n"

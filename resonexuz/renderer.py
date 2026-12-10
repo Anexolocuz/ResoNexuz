@@ -24,6 +24,21 @@ def _hsv_rgb(h: float, s: float, v: float) -> tuple[float, float, float]:
     return colorsys.hsv_to_rgb(h % 1.0, s, v)
 
 
+GRIS_REPOSO = (0.19, 0.20, 0.235)   # color en reposo (sin audio) cuando idle_color está vacío
+BRILLO_REPOSO = 0.55                # idle_color se atenúa para que el reposo siga siendo tranquilo
+
+
+def _idle_rgb(valor: object) -> tuple[float, float, float]:
+    """[color] idle_color ("#rrggbb") -> RGB atenuado; vacío o inválido -> gris de siempre."""
+    texto = str(valor or "").strip().lstrip("#")
+    if len(texto) != 6:
+        return GRIS_REPOSO
+    try:
+        return tuple(int(texto[i:i + 2], 16) / 255 * BRILLO_REPOSO for i in (0, 2, 4))
+    except ValueError:
+        return GRIS_REPOSO
+
+
 def _mix_rgb(a: tuple[float, float, float], b: tuple[float, float, float], t: float) -> tuple[float, float, float]:
     return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t)
 
@@ -72,6 +87,7 @@ class Renderer:
         self.reactivity = 1.0
         self.density = 1.0
         self.harmony = HARMONY["split_complementary"]
+        self.idle_rgb = GRIS_REPOSO
         self.render_scale = 1.0
         self.q_echo = True
         self.q_plexus_facets = True
@@ -88,6 +104,7 @@ class Renderer:
         vis = cfg["visual"]
         q = cfg.get("quality", DEFAULTS["quality"])
         self.harmony = HARMONY.get(str(cfg["color"]["harmony"]), HARMONY["split_complementary"])
+        self.idle_rgb = _idle_rgb(cfg["color"].get("idle_color", ""))
         self.ring_size = float(vis["ring_size"])
         self.reactivity = float(vis["ring_reactivity"])
         self.density = float(vis["particle_density"])
@@ -97,6 +114,7 @@ class Renderer:
         self.q_plexus_aura = bool(q.get("plexus_aura", True))
 
         self._set("u_harmony", self.harmony)
+        self._set("u_idle_color", self.idle_rgb)
         self._set("u_ring_size", self.ring_size)
         self._set("u_reactivity", self.reactivity)
         self._set("u_density", self.density)
@@ -167,7 +185,7 @@ class Renderer:
         d = f.dyn
         calm = max(0.0, min(1.0, float(f.idle)))
         bass = d.bass_env * (1.0 - calm) + (0.30 + 0.25 * math.sin(t * 0.9)) * calm
-        gray = (0.19, 0.20, 0.235)
+        gray = self.idle_rgb
         col_base = _mix_rgb(_hsv_rgb(d.base_hue, 0.82, 0.95), gray, calm)
         col_opp1 = _mix_rgb(_hsv_rgb(d.base_hue + 0.50, 0.92, 1.0), gray, calm)
         col_opp2 = _mix_rgb(_hsv_rgb(d.base_hue + self.harmony, 0.88, 1.0), gray, calm)

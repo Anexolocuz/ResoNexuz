@@ -9,6 +9,7 @@ uniform float u_peak1;          // pico primario: bombo / drop -> color opuesto 
 uniform float u_peak2;          // pico secundario: caja / agudos -> color complementario dividido
 uniform float u_bass;           // envolvente de graves suavizada
 uniform float u_idle;           // 0 = audio activo, 1 = reposo (respiración)
+uniform vec3 u_idle_color;    // color en reposo ([color] idle_color, atenuado)
 uniform float u_balance;        // balance estéreo [-1 izq .. +1 der]
 uniform float u_ring_size;
 uniform float u_reactivity;
@@ -152,7 +153,7 @@ void main() {
     vec3 col_base = hsv2rgb(vec3(u_base_hue, 0.82, 0.95));
     vec3 col_opp1 = hsv2rgb(vec3(fract(u_base_hue + 0.50), 0.92, 1.00));
     vec3 col_opp2 = hsv2rgb(vec3(fract(u_base_hue + u_harmony), 0.88, 1.00));
-    vec3 gray = vec3(0.19, 0.20, 0.235);
+    vec3 gray = u_idle_color;
     col_base = mix(col_base, gray, calm);
     col_opp1 = mix(col_opp1, gray, calm);
     col_opp2 = mix(col_opp2, gray, calm);
