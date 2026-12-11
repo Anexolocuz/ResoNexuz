@@ -2,6 +2,7 @@
 
 ## [Sin publicar] - 2026-12-09
 - Nueva opción `[color] idle_color` (`"#rrggbb"`, vacía por defecto): en reposo, sin audio, el anillo y las mallas 3D se mezclan hacia ese color atenuado (×0,55) en lugar del gris fijo. Pensada para que otro programa (por ejemplo, un tema que cambia con la hora) tiña el visualizador; se recarga en vivo como el resto de `config.toml`.
+- Fondo Wayland: arreglado «Unable to create a GL context» (el fondo animado no aparecía). GTK 4 elegía OpenGL ES para su contexto (NVIDIA 620 + EGL) y no podía crear el OpenGL 3.3 de escritorio que pide el `GLArea`; ahora se fija `GDK_DISABLE=gles-api` antes de cargar GTK. Además, si el contexto falla (por ejemplo, la GPU aún no lista al iniciar sesión), la ventana se recrea con espera creciente (1 s a 10 s, hasta 30 intentos) en lugar de quedarse sin dibujar.
 
 ## [1.1.0] - 2026-11-24
 - Optimización de CPU en mallas 3D plexus (caché de geometría estática, cálculo aislado para electrones del átomo, empaquetado vectorizado con NumPy y reutilización de proyección para el eco) y vectorización matricial de bandas FFT estéreo en `AudioEngine`.

@@ -39,6 +39,12 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
     """Inicia el fondo Wayland si GTK4 y gtk4-layer-shell están disponibles; si no, devuelve None."""
     if not sys.platform.startswith("linux") or not os.environ.get("WAYLAND_DISPLAY"):
         return None
+    # GTK 4 puede elegir OpenGL ES para su propio contexto (pasó con NVIDIA 620 + EGL, 2026-12-11) y entonces no
+    # logra crear el contexto OpenGL 3.3 de escritorio que pide el GLArea («Unable to create a GL context»).
+    # Desactivar la API GLES antes de cargar GTK lo obliga a usar OpenGL de escritorio.
+    disabled = [x for x in os.environ.get("GDK_DISABLE", "").split(",") if x]
+    if "gles-api" not in disabled:
+        os.environ["GDK_DISABLE"] = ",".join(disabled + ["gles-api"])
     try:
         import gi
         gi.require_version("Gtk", "4.0")
@@ -85,7 +91,12 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
         def on_realize(self, area: Gtk.GLArea) -> None:
             area.make_current()
             if area.get_error() is not None:
+                # Al iniciar sesión la GPU o el compositor pueden no estar listos todavía: sin reintento la
+                # ventana quedaba viva pero sin GL, tapando el fondo fijo. Se recrea la ventana más tarde.
                 print(f"[resonexuz] GLArea: {area.get_error()}", file=sys.stderr)
+                self.app.schedule_gl_retry(self)
+            else:
+                self.app.gl_retries = 0
 
         def on_unrealize(self, area: Gtk.GLArea) -> None:
             if self.ctx is None and self.renderer is None:
@@ -163,6 +174,7 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
             self._frame: Frame | None = None
             self._frame_t = 0.0
             self.windows: dict[int, WallpaperWindow] = {}
+            self.gl_retries = 0
             self._sync_timer_id: int | None = None
             self._tick_timer_id: int | None = None
             self._reload_timer_id: int | None = None
@@ -198,6 +210,27 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
                     GLibUnix.signal_add(GLib.PRIORITY_HIGH, sig, self.quit_all)
                 else:
                     GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, self.quit_all)
+
+        def schedule_gl_retry(self, win: "WallpaperWindow") -> None:
+            """Recrea una ventana cuyo contexto GL falló, con espera creciente (1 s, 2 s… hasta 10 s)."""
+            if getattr(win, "_gl_retry_pending", False):
+                return
+            if self.gl_retries >= 30:
+                print("[resonexuz] GLArea: sin contexto GL tras 30 intentos; se deja el fondo fijo.", file=sys.stderr)
+                return
+            self.gl_retries += 1
+            win._gl_retry_pending = True
+            delay = min(10_000, 1000 * self.gl_retries)
+            print(f"[resonexuz] Reintento {self.gl_retries} de crear el contexto GL en {delay // 1000} s.", file=sys.stderr)
+            GLib.timeout_add(delay, self._retry_window, win)
+
+        def _retry_window(self, win: "WallpaperWindow") -> bool:
+            for key, w in list(self.windows.items()):
+                if w is win:
+                    self.windows.pop(key)
+                    win.close()
+            self.sync_monitors()
+            return False
 
         def schedule_sync_monitors(self) -> None:
             if self._sync_timer_id is not None:
