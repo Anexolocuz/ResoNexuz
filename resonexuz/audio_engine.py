@@ -103,6 +103,33 @@ class AudioEngine:
             self.silence_rms = float(a["silence_rms"])
             self.silence_seconds = float(a["silence_seconds"])
             self.stereo_sep = float(np.clip(float(a.get("stereo_separation", 1.0)), 0.0, 1.0))
+            self.dynamics.update_config(cfg)
+
+    def _process_silence(self, samples: np.ndarray) -> bool:
+        """Atajo sin FFT para bloques en silencio. Devuelve False si el bloque necesita el análisis completo.
+
+        Una banda nunca supera 2 (ventana) x 2,4 (inclinación) x el pico del bloque. Si esa cota no alcanza al
+        AGC y el bloque es silencio, el espectro se anularía de todos modos: el resultado es idéntico.
+        """
+        peak = max(float(samples.max()), -float(samples.min()))
+        agc = max(self._agc_max * 0.993, 0.015)
+        if not (peak < self.silence_rms and 4.9 * peak < agc):
+            return False
+        rms = 0.0
+        if peak > 0.0:
+            flat = samples.ravel()
+            left, right = (flat[0::2], flat[1::2]) if flat.size == CHUNK * 2 else (flat, flat)
+            rms = float(np.sqrt(max(np.mean(left * left), np.mean(right * right))))
+        with self._lock:
+            self._agc_max = agc
+            self._silent_blocks += 1
+            self._target_l = self._target_r = self._zero_spec
+            self._balance_target = 0.0
+            self._last_block = time.monotonic()
+            self.rms = rms
+            self.agc = agc
+            self.dynamics.update(self._zero_spec, False)
+        return True
 
     def _fft_bands(self, ch: np.ndarray) -> np.ndarray:
         mag = np.abs(np.fft.rfft(ch * self.window)) / self.win_norm
@@ -110,6 +137,8 @@ class AudioEngine:
 
     def process_block(self, samples: np.ndarray) -> None:
         samples = samples.astype(np.float32, copy=False)
+        if self._process_silence(samples):
+            return
         if samples.ndim == 2 and samples.shape[1] >= 2:
             left, right = samples[:, 0], samples[:, 1]
         elif samples.ndim == 2 and samples.shape[1] == 1:
@@ -211,12 +240,19 @@ class AudioEngine:
 
     def _capture_parec(self) -> None:
         need = CHUNK * 2 * 4
+        failures = 0
         while self._running:
             try:
-                self._proc = subprocess.Popen(PAREC_CMD, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
-            except OSError:
-                break
-            proc = self._proc
+                proc = subprocess.Popen(PAREC_CMD, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            except OSError as exc:
+                failures += 1
+                if failures == 1:
+                    print(f"[resonexuz] No se pudo ejecutar parec ({exc}); se seguirá intentando.", file=sys.stderr)
+                time.sleep(1.0)
+                continue
+            self._proc = proc
+            if not self._running:  # stop() pudo ejecutarse mientras se lanzaba parec
+                proc.terminate()
             buf = b""
             while self._running and proc.stdout is not None:
                 chunk = proc.stdout.read(need - len(buf))
@@ -224,11 +260,16 @@ class AudioEngine:
                     break
                 buf += chunk
                 if len(buf) >= need:
+                    failures = 0
                     self.process_block(np.frombuffer(buf[:need], dtype="<f4"))
                     buf = b""
             if proc.poll() is None:
                 proc.terminate()
             if self._running:
+                failures += 1
+                if failures == 5:
+                    print("[resonexuz] parec termina sin entregar audio (¿servidor de sonido detenido?); "
+                          "se seguirá intentando.", file=sys.stderr)
                 time.sleep(1.0)
 
     def _capture_soundcard(self) -> bool:

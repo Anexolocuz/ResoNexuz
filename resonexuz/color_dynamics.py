@@ -51,17 +51,7 @@ class ColorDynamics:
         self.high_mask = (self.f >= HIGH_RANGE[0]) & (self.f <= HIGH_RANGE[1])
         self.log_f = np.log10(self.f)
 
-        peaks, color = cfg["peaks"], cfg["color"]
-        self.primary_ratio = float(peaks["primary_ratio"])
-        self.secondary_ratio = float(peaks["secondary_ratio"])
-        self.hue_smoothing = float(color["hue_smoothing"])
-        self.history_s = max(5.0, float(color["history_seconds"]))
-        # La memoria corta nunca puede ser más larga que la mitad de la larga: si no, la comparación "ahora vs. habitual" se invierte.
-        self.short_s = max(1.0, min(float(color["short_seconds"]), self.history_s * 0.5))
-        self.mode_weight = float(np.clip(color["mode_weight"], 0.0, 1.0))
-        self.short_influence = float(color["short_influence"])
-        self.tempo_influence = float(color["tempo_influence"])
-        self.tone_influence = float(color["tone_influence"])
+        self.update_config(cfg)
 
         self.base_hue = 0.45
         self.beat_speed = 0.35
@@ -74,8 +64,6 @@ class ColorDynamics:
         self._hist_fast = np.zeros(N_ZONES)   # memoria corta (short_seconds): qué se enfatiza ahora
         self.short_pos = 0.5
         self._zone_pos = (np.arange(N_ZONES) + 0.5) / N_ZONES
-        self._hist_decay = math.exp(-block_dt / self.history_s)
-        self._fast_decay = math.exp(-block_dt / self.short_s)
         self.peak_primary = 0.0
         self.peak_secondary = 0.0
         self.bass_target = 0.0
@@ -91,6 +79,22 @@ class ColorDynamics:
         self._onsets: deque[float] = deque()
         self._last_onset = -10.0
         self._media_t = 0.0
+
+    def update_config(self, cfg: dict) -> None:
+        """Aplica [peaks] y [color] sin reiniciar los historiales (arranque y recarga en vivo)."""
+        peaks, color = cfg["peaks"], cfg["color"]
+        self.primary_ratio = float(peaks["primary_ratio"])
+        self.secondary_ratio = float(peaks["secondary_ratio"])
+        self.hue_smoothing = float(color["hue_smoothing"])
+        self.history_s = max(5.0, float(color["history_seconds"]))
+        # La memoria corta nunca puede ser más larga que la mitad de la larga: si no, la comparación "ahora vs. habitual" se invierte.
+        self.short_s = max(1.0, min(float(color["short_seconds"]), self.history_s * 0.5))
+        self.mode_weight = float(np.clip(color["mode_weight"], 0.0, 1.0))
+        self.short_influence = float(color["short_influence"])
+        self.tempo_influence = float(color["tempo_influence"])
+        self.tone_influence = float(color["tone_influence"])
+        self._hist_decay = math.exp(-self.block_dt / self.history_s)
+        self._fast_decay = math.exp(-self.block_dt / self.short_s)
 
     # ---- análisis por bloque de audio (hilo de captura) ----
     def update(self, norm: np.ndarray, active: bool) -> None:
