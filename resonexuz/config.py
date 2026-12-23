@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import json
+import math
 import os
 import sys
 import tomllib
@@ -132,8 +134,45 @@ def ensure_user_files() -> tuple[Path, Path]:
     return cfg_file, shp_file
 
 
-def load_config(path: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Devuelve la configuración mezclando config.toml sobre los valores por defecto."""
+def _coerce(value: Any, base: Any) -> Any:
+    """Convierte value al tipo de base; lanza ValueError si no se puede (sin recortar rangos)."""
+    if isinstance(base, bool):
+        if isinstance(value, bool) or value in (0, 1):
+            return bool(value)
+        raise ValueError("se esperaba true o false")
+    if isinstance(base, (int, float)):
+        try:
+            num = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("se esperaba un número") from None
+        if isinstance(value, bool) or not math.isfinite(num):
+            raise ValueError("se esperaba un número finito")
+        return int(num) if isinstance(base, int) else num
+    if not isinstance(value, str):
+        raise ValueError("se esperaba un texto")
+    return value
+
+
+def _merge_section(section: str, base: dict[str, Any], values: dict[str, Any]) -> None:
+    """Mezcla values sobre base; un valor de tipo incorrecto se avisa y conserva el que había."""
+    for key, value in values.items():
+        if key in base:
+            try:
+                value = _coerce(value, base[key])
+            except ValueError as exc:
+                print(f"[resonexuz] config.toml: [{section}] {key} = {value!r} no es válido ({exc}); "
+                      f"se usa {base[key]!r}.", file=sys.stderr)
+                continue
+        base[key] = value
+
+
+def load_config(path: Path | None = None,
+                fallback: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+    """Devuelve la configuración mezclando config.toml sobre los valores por defecto.
+
+    Si el archivo no se puede leer o no es TOML válido devuelve fallback (la recarga en vivo pasa ahí la
+    última configuración buena) o, si no se indica, los valores por defecto.
+    """
     cfg = copy.deepcopy(DEFAULTS)
     path = path or default_config_path()
     if not path.exists():
@@ -143,23 +182,24 @@ def load_config(path: Path | None = None) -> dict[str, dict[str, Any]]:
             user = tomllib.load(fh)
     except FileNotFoundError:
         return cfg
-    except tomllib.TOMLDecodeError as exc:
-        print(f"[resonexuz] config.toml inválido ({exc}); usando valores por defecto.")
-        return cfg
+    except (OSError, ValueError) as exc:  # TOMLDecodeError y UnicodeDecodeError son ValueError
+        used = "valores por defecto" if fallback is None else "la última configuración válida"
+        print(f"[resonexuz] config.toml inválido ({exc}); usando {used}.", file=sys.stderr)
+        return cfg if fallback is None else fallback
     for section, values in user.items():
         if isinstance(values, dict) and section in cfg:
             if section == "quality":
                 preset = values.get("preset")
                 if isinstance(preset, str) and preset in QUALITY_PRESETS:
                     cfg["quality"].update(QUALITY_PRESETS[preset])
-            cfg[section].update(values)
+            _merge_section(section, cfg[section], values)
+    cfg["audio"]["gamma"] = max(0.01, cfg["audio"]["gamma"])  # con gamma <= 0 el espectro sería infinito
+    cfg["display"]["monitor"] = max(0, cfg["display"]["monitor"])
     return cfg
 
 
 def validate_quality(raw_q: dict[str, Any], base_q: dict[str, Any] | None = None) -> dict[str, Any]:
     """Valida y normaliza la sección [quality] de config.toml."""
-    import math
-
     out = copy.deepcopy(base_q if base_q is not None else DEFAULTS["quality"])
     if not isinstance(raw_q, dict):
         return out
@@ -193,6 +233,11 @@ def validate_quality(raw_q: dict[str, Any], base_q: dict[str, Any] | None = None
     return out
 
 
+def _toml_str(value: Any) -> str:
+    """Cadena básica de TOML: comparte con JSON las comillas y los escapes."""
+    return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def serialize_toml(cfg: dict[str, dict[str, Any]]) -> str:
     a, pk, c, v, d, w = cfg["audio"], cfg["peaks"], cfg["color"], cfg["visual"], cfg["display"], cfg["wallpaper"]
     q = cfg.get("quality", DEFAULTS["quality"])
@@ -208,7 +253,7 @@ def serialize_toml(cfg: dict[str, dict[str, Any]]) -> str:
         f"primary_ratio = {pk['primary_ratio']}\n"
         f"secondary_ratio = {pk['secondary_ratio']}\n\n"
         "[color]\n"
-        f"harmony = \"{c['harmony']}\"\n"
+        f"harmony = {_toml_str(c['harmony'])}\n"
         f"history_seconds = {c['history_seconds']}\n"
         f"short_seconds = {c['short_seconds']}\n"
         f"mode_weight = {c['mode_weight']}\n"
@@ -216,7 +261,7 @@ def serialize_toml(cfg: dict[str, dict[str, Any]]) -> str:
         f"tempo_influence = {c['tempo_influence']}\n"
         f"tone_influence = {c['tone_influence']}\n"
         f"hue_smoothing = {c['hue_smoothing']}\n"
-        f"idle_color = \"{c.get('idle_color', '')}\"\n\n"
+        f"idle_color = {_toml_str(c.get('idle_color', ''))}\n\n"
         "[visual]\n"
         f"ring_size = {v['ring_size']}\n"
         f"ring_reactivity = {v['ring_reactivity']}\n"

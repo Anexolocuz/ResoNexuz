@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -45,12 +46,21 @@ def _default_shapes() -> dict[str, Any]:
     return json.loads((PKG_DIR / "shapes.json").read_text(encoding="utf-8"))
 
 
+def _num(value: Any, default: float, lo: float, hi: float) -> float:
+    """Número finito acotado a [lo, hi]; cualquier otra cosa devuelve default."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, num)) if math.isfinite(num) else default
+
+
 def _merge_level(default_lvl: dict[str, Any], user_lvl: dict[str, Any]) -> dict[str, Any]:
     out = dict(default_lvl)
     for k, v in user_lvl.items():
         if k in out:
             out[k] = v
-    out["id"] = int(out["id"])
+    out["id"] = int(_num(out["id"], default_lvl["id"], 0, 1000))
     out["enabled"] = bool(out["enabled"])
     if out["mode"] not in ("preset", "custom", "3d"):
         out["mode"] = "preset"
@@ -60,39 +70,45 @@ def _merge_level(default_lvl: dict[str, Any], user_lvl: dict[str, Any]) -> dict[
         out["shape_3d"] = "sphere"
     if out["rot_axis"] not in ("y", "xy", "xyz"):
         out["rot_axis"] = "y"
-    out["rot_dir"] = -1 if int(out["rot_dir"]) < 0 else 1
-    out["rot_speed"] = float(np.clip(float(out["rot_speed"]), 0.0, 5.0))
-    out["scale"] = float(np.clip(float(out["scale"]), 0.12, 0.70))
-    out["reactivity"] = float(np.clip(float(out["reactivity"]), 0.0, 3.0))
+    out["rot_dir"] = -1 if _num(out["rot_dir"], default_lvl["rot_dir"], -1, 1) <= -1 else 1
+    out["rot_speed"] = _num(out["rot_speed"], default_lvl["rot_speed"], 0.0, 5.0)
+    out["scale"] = _num(out["scale"], default_lvl["scale"], 0.12, 0.70)
+    out["reactivity"] = _num(out["reactivity"], default_lvl["reactivity"], 0.0, 3.0)
     out["echo_enabled"] = bool(out["echo_enabled"])
-    out["echo_amp"] = float(np.clip(float(out["echo_amp"]), 0.2, 3.0))
-    out["echo_offset"] = float(np.clip(float(out["echo_offset"]), 0.005, 0.15))
+    out["echo_amp"] = _num(out["echo_amp"], default_lvl["echo_amp"], 0.2, 3.0)
+    out["echo_offset"] = _num(out["echo_offset"], default_lvl["echo_offset"], 0.005, 0.15)
     out["echo_peak_only"] = bool(out["echo_peak_only"])
-    out["echo_threshold"] = float(np.clip(float(out["echo_threshold"]), 0.15, 0.95))
+    out["echo_threshold"] = _num(out["echo_threshold"], default_lvl["echo_threshold"], 0.15, 0.95)
     out["closed"] = bool(out["closed"])
     if out["color_role"] not in ("base", "opp1", "opp2"):
         out["color_role"] = "base"
     pts = []
-    for p in out.get("custom_points") or []:
+    raw_pts = out.get("custom_points")
+    for p in raw_pts if isinstance(raw_pts, list) else []:
         if isinstance(p, (list, tuple)) and len(p) >= 2:
-            pts.append([float(np.clip(float(p[0]), 0.0, 1.0)), float(np.clip(float(p[1]), -1.0, 1.0))])
+            pts.append([_num(p[0], 0.0, 0.0, 1.0), _num(p[1], 0.0, -1.0, 1.0)])
     out["custom_points"] = pts
     return out
 
 
-def load_shapes(path: Path | None = None) -> dict[str, Any]:
-    """Carga shapes.json mezclándolo con la estructura por defecto."""
+def load_shapes(path: Path | None = None, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Carga shapes.json mezclándolo con la estructura por defecto.
+
+    Si el archivo existe pero no es JSON válido, devuelve fallback (o los valores por defecto).
+    """
     cfg = _default_shapes()
     path = path or default_shapes_path()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except FileNotFoundError:
         return cfg
+    except (OSError, ValueError, RecursionError) as exc:
+        used = "valores por defecto" if fallback is None else "las últimas formas válidas"
+        print(f"[resonexuz] shapes.json inválido ({exc}); usando {used}.", file=sys.stderr)
+        return cfg if fallback is None else fallback
     if isinstance(raw, dict):
-        gi = float(raw.get("guide_inner", cfg["guide_inner"]))
-        go = float(raw.get("guide_outer", cfg["guide_outer"]))
-        cfg["guide_inner"] = float(np.clip(gi, 0.08, 0.55))
-        cfg["guide_outer"] = float(np.clip(go, cfg["guide_inner"] + 0.12, 0.96))
+        cfg["guide_inner"] = _num(raw.get("guide_inner"), cfg["guide_inner"], 0.08, 0.55)
+        cfg["guide_outer"] = _num(raw.get("guide_outer"), cfg["guide_outer"], cfg["guide_inner"] + 0.12, 0.96)
         user_levels = raw.get("levels")
         if isinstance(user_levels, list):
             merged = []
