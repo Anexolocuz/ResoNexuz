@@ -24,6 +24,8 @@ Visualizador de audio estéreo en tiempo real (OpenGL 3.3 / ModernGL) utilizable
 
 ## Instalación rápida
 
+Requiere **Python 3.11 o posterior**.
+
 ### Linux y macOS
 ```bash
 git clone https://github.com/Anexolocuz/ResoNexuz.git
@@ -85,6 +87,8 @@ Los ajustes de usuario se guardan en:
 - Linux / macOS: `~/.config/resonexuz/` (`config.toml` y `shapes.json`)
 - Windows: `%APPDATA%\ResoNexuz\`
 - Variable opcional para usar otra carpeta: `RESONEXUZ_CONFIG_DIR`
+
+El configurador web solo responde a direcciones IP, nombres locales y el nombre del equipo. Si lo publicas detrás de un proxy con dominio propio, añádelo a `RESONEXUZ_ALLOWED_HOSTS` (nombres separados por comas).
 
 ## Pruebas
 
