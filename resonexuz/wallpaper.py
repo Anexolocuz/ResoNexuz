@@ -13,6 +13,32 @@ from .renderer import Renderer, write_png
 from .shapes import default_shapes_path, load_shapes
 
 
+MAX_GL_RETRIES = 30
+RENDER_RETRY_S = 2.0
+
+
+class FramebufferCache:
+    """Reutiliza el objeto moderngl del framebuffer que GTK deja enlazado al dibujar.
+
+    Cada detect_framebuffer() reserva memoria que moderngl no libera sola, y llamar a release() sobre ese objeto
+    borraría el framebuffer de GTK. Por eso se detecta solo cuando cambia el tamaño, no en cada fotograma.
+    El GLArea conserva el mismo framebuffer entre realize y unrealize; la caché se vacía al soltar el contexto.
+    """
+
+    def __init__(self) -> None:
+        self._fbo = None
+        self._size = (0, 0)
+
+    def get(self, ctx, w: int, h: int):
+        if self._fbo is None or self._size != (w, h):
+            self._fbo = ctx.detect_framebuffer()
+            self._size = (w, h)
+        return self._fbo
+
+    def clear(self) -> None:
+        self._fbo = None
+
+
 def _create_gl_context():
     """Detecta el contexto EGL/GLX actual de GTK4 en cada ventana sin usar _store.default_context."""
     from collections import deque
@@ -67,7 +93,8 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
             self.renderer: Renderer | None = None
             self.cfg_gen = -1
             self.shape_gen = -1
-            self._last_err_t = 0.0
+            self.fbo_cache = FramebufferCache()
+            self._render_retry_t = 0.0
 
             LayerShell.init_for_window(self)
             LayerShell.set_namespace(self, "resonexuz-wallpaper")
@@ -101,23 +128,31 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
         def on_unrealize(self, area: Gtk.GLArea) -> None:
             if self.ctx is None and self.renderer is None:
                 return
-            try:
-                area.make_current()
-                if self.renderer is not None:
-                    self.renderer.release()
-                    self.renderer = None
-                if self.ctx is not None:
-                    self.ctx.release()
-                    self.ctx = None
-            except Exception as exc:
-                print(f"[resonexuz] Error liberando GL: {exc}", file=sys.stderr)
+            area.make_current()
+            self.release_gl()
+
+        def release_gl(self) -> None:
+            """Suelta el renderizador y el contexto moderngl (el contexto GL de GTK debe estar activo)."""
+            self.fbo_cache.clear()
+            renderer, ctx = self.renderer, self.ctx
+            self.renderer = self.ctx = None
+            for obj in (renderer, ctx):
+                if obj is None:
+                    continue
+                try:
+                    obj.release()
+                except Exception as exc:
+                    print(f"[resonexuz] Error liberando GL: {exc}", file=sys.stderr)
 
         def on_render(self, area: Gtk.GLArea, _gdk_ctx) -> bool:
+            if time.monotonic() < self._render_retry_t:
+                return False
             try:
                 area.make_current()
                 if area.get_error() is not None:
+                    self.app.schedule_gl_retry(self)
                     return False
-                if self.ctx is None:
+                if self.renderer is None:
                     self.ctx = _create_gl_context()
                     self.renderer = Renderer(self.ctx, self.app.cfg, self.app.shapes_cfg)
                     self.cfg_gen = self.app.cfg_gen
@@ -133,7 +168,7 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
                 scale = max(1, area.get_scale_factor())
                 w, h = area.get_width() * scale, area.get_height() * scale
                 if w > 0 and h > 0:
-                    fbo = self.ctx.detect_framebuffer()
+                    fbo = self.fbo_cache.get(self.ctx, w, h)
                     fbo.use()
                     t = time.monotonic() - self.app.start
                     self.renderer.draw(self.app.frame(), w, h, t)
@@ -142,10 +177,10 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
                         self.app.snapped = True
                         write_png(snap, fbo.read(components=3, alignment=1), w, h)
             except Exception as exc:
-                now = time.monotonic()
-                if now - self._last_err_t > 5.0:
-                    self._last_err_t = now
-                    print(f"[resonexuz] Error de render: {exc}", file=sys.stderr)
+                # Se empieza de cero más tarde: un renderizador a medio crear fallaría en todos los fotogramas.
+                print(f"[resonexuz] Error de render: {exc}; se reinicia en {RENDER_RETRY_S:.0f} s.", file=sys.stderr)
+                self.release_gl()
+                self._render_retry_t = time.monotonic() + RENDER_RETRY_S
                 return False
             return True
 
@@ -175,6 +210,8 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
             self._frame_t = 0.0
             self.windows: dict[int, WallpaperWindow] = {}
             self.gl_retries = 0
+            self.gl_failed: set[int] = set()
+            self._activated = False
             self._sync_timer_id: int | None = None
             self._tick_timer_id: int | None = None
             self._reload_timer_id: int | None = None
@@ -193,14 +230,17 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
             return self._frame
 
         def do_activate(self) -> None:
+            if self._activated:  # otro lanzamiento reactiva esta instancia: ya está todo en marcha
+                return
             if not LayerShell.is_supported():
                 print("[resonexuz] El compositor no soporta wlr-layer-shell.", file=sys.stderr)
                 self.quit()
                 return
+            self._activated = True
             self.hold()
             self.engine.start(demo=self.demo)
             self.sync_monitors()
-            Gdk.Display.get_default().get_monitors().connect("items-changed", lambda *_: self.schedule_sync_monitors())
+            Gdk.Display.get_default().get_monitors().connect("items-changed", self.on_monitors_changed)
             self._tick_timer_id = GLib.timeout_add(self._interval(), self.tick)
             self._reload_timer_id = GLib.timeout_add(500, self.check_hot_reload)
             if self.seconds:
@@ -215,8 +255,11 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
             """Recrea una ventana cuyo contexto GL falló, con espera creciente (1 s, 2 s… hasta 10 s)."""
             if getattr(win, "_gl_retry_pending", False):
                 return
-            if self.gl_retries >= 30:
-                print("[resonexuz] GLArea: sin contexto GL tras 30 intentos; se deja el fondo fijo.", file=sys.stderr)
+            if self.gl_retries >= MAX_GL_RETRIES:
+                print(f"[resonexuz] GLArea: sin contexto GL tras {MAX_GL_RETRIES} intentos; se deja el fondo fijo.",
+                      file=sys.stderr)
+                win._gl_retry_pending = True
+                GLib.idle_add(self._give_up_window, win)
                 return
             self.gl_retries += 1
             win._gl_retry_pending = True
@@ -224,11 +267,28 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
             print(f"[resonexuz] Reintento {self.gl_retries} de crear el contexto GL en {delay // 1000} s.", file=sys.stderr)
             GLib.timeout_add(delay, self._retry_window, win)
 
-        def _retry_window(self, win: "WallpaperWindow") -> bool:
+        def _close_window(self, win: "WallpaperWindow") -> int | None:
             for key, w in list(self.windows.items()):
                 if w is win:
                     self.windows.pop(key)
                     win.close()
+                    return key
+            return None
+
+        def _give_up_window(self, win: "WallpaperWindow") -> bool:
+            """Cierra la ventana sin GL (si no, taparía el fondo fijo) hasta que cambien los monitores."""
+            key = self._close_window(win)
+            if key is not None:
+                self.gl_failed.add(key)
+            return False
+
+        def on_monitors_changed(self, *_a) -> None:
+            self.gl_failed.clear()
+            self.gl_retries = 0
+            self.schedule_sync_monitors()
+
+        def _retry_window(self, win: "WallpaperWindow") -> bool:
+            self._close_window(win)
             self.sync_monitors()
             return False
 
@@ -261,7 +321,7 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
                     self.windows.pop(key).close()
 
             for key, mon in current.items():
-                if key not in self.windows:
+                if key not in self.windows and key not in self.gl_failed:
                     win = WallpaperWindow(self, mon)
                     win.present()
                     self.windows[key] = win
@@ -270,10 +330,18 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
                 self._sync_timer_id = GLib.timeout_add(600, self._debounced_sync)
 
         def check_hot_reload(self) -> bool:
+            # Una excepción aquí haría que GLib quitara el temporizador y la recarga en vivo moriría sin aviso.
+            try:
+                self.hot_reload()
+            except Exception as exc:
+                print(f"[resonexuz] Error en la recarga en vivo: {exc}", file=sys.stderr)
+            return True
+
+        def hot_reload(self) -> None:
             cm = self._mtime(self.cfg_path)
             if cm and cm != self._cfg_mtime:
                 self._cfg_mtime = cm
-                self.cfg = load_config(self.cfg_path)
+                self.cfg = load_config(self.cfg_path, fallback=self.cfg)
                 self.engine.update_config(self.cfg)
                 if self.fps_override is None:
                     self.fps = max(10, int(self.cfg.get("wallpaper", {}).get("fps", 60)))
@@ -285,9 +353,8 @@ def try_run_wayland_wallpaper(cfg_path: Path | None = None, shapes_path: Path | 
             sm = self._mtime(self.shapes_path)
             if sm and sm != self._shapes_mtime:
                 self._shapes_mtime = sm
-                self.shapes_cfg = load_shapes(self.shapes_path)
+                self.shapes_cfg = load_shapes(self.shapes_path, fallback=self.shapes_cfg)
                 self.shape_gen += 1
-            return True
 
         def _interval(self, idle: float = 0.0) -> int:
             active_fps = self.fps if self.fps_override is not None else (
