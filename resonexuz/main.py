@@ -116,7 +116,7 @@ def _target_fps(cfg: dict, wallpaper_win: bool, idle: float) -> int:
     idle_fps = int(q.get("idle_fps", 15))
     max_fps = int(q.get("max_fps", 60))
     if idle > 0.92 and idle_fps > 0:
-        return idle_fps
+        return min(idle_fps, max_fps) if max_fps > 0 else idle_fps
     if wallpaper_win:
         wp_fps = max(10, int(cfg.get("wallpaper", {}).get("fps", 60)))
         return min(wp_fps, max_fps) if max_fps > 0 else wp_fps
@@ -239,13 +239,13 @@ def run_window(engine: AudioEngine, cfg: dict, cfg_path: Path, shapes_path: Path
                 cm = _mtime(cfg_path)
                 if cm and cm != cfg_mt:
                     cfg_mt = cm
-                    cfg = load_config(cfg_path)
+                    cfg = load_config(cfg_path, fallback=cfg)
                     engine.update_config(cfg)
                     renderer.update_config(cfg)
                 sm = _mtime(shapes_path)
                 if sm and sm != shp_mt:
                     shp_mt = sm
-                    renderer.update_shapes(load_shapes(shapes_path))
+                    renderer.update_shapes(load_shapes(shapes_path, fallback=renderer.shapes_cfg))
 
             w, h = fb_size[0], fb_size[1]
             if w > 0 and h > 0:
@@ -296,10 +296,14 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     if args.with_ui:
         from .web_ui import start_ui_background
-        url = start_ui_background(host=args.host, port=args.port, cfg_path=cfg_path, shapes_path=shapes_path)
-        print(f"[resonexuz] Configurador web en {url}")
-        if not args.no_browser:
-            threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+        try:
+            url = start_ui_background(host=args.host, port=args.port, cfg_path=cfg_path, shapes_path=shapes_path)
+        except OSError as exc:
+            print(f"[resonexuz] Configurador web no disponible en {args.host}:{args.port} ({exc}).", file=sys.stderr)
+        else:
+            print(f"[resonexuz] Configurador web en {url}")
+            if not args.no_browser:
+                threading.Timer(0.4, lambda: webbrowser.open(url)).start()
 
     if args.headless:
         args.diag = True

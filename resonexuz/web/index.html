@@ -243,7 +243,7 @@ function setMsg(txt, cls = "") { const el = $("#msg"); el.className = "msg " + c
 
 function renderTabs() {
   $("#lvlTabs").innerHTML = state.shapes.levels.map((l, i) =>
-    `<button class="tab ${i === activeLvl ? "activo" : ""}" data-tab="${i}">${l.enabled ? "●" : "○"} ${l.name}</button>`
+    `<button class="tab ${i === activeLvl ? "activo" : ""}" data-tab="${i}">${l.enabled ? "●" : "○"} ${l.name.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)}</button>`
   ).join("");
 }
 

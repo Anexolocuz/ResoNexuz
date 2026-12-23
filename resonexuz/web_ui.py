@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import math
 import os
+import signal
+import socket
+import sys
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +18,32 @@ from typing import Any
 from .config import PKG_DIR, QUALITY_PRESETS, default_config_path, load_config, serialize_toml, validate_quality
 from .shapes import PRESETS_2D, SHAPES_3D, default_shapes_path, load_shapes
 
+MAX_BODY = 131072
 WEB_HTML = PKG_DIR / "web" / "index.html"
+
+
+def _host_allowed(header: str | None, bind_host: str) -> bool:
+    """Frena el DNS rebinding: una web ajena que apunte su dominio a esta máquina llega con ese dominio en Host.
+
+    Se aceptan direcciones IP, nombres locales (sin punto, .local, .localhost, .lan, .home.arpa), el nombre de este
+    equipo, el valor de --host y los de RESONEXUZ_ALLOWED_HOSTS (separados por comas; útil tras un proxy).
+    """
+    host = (header or "").strip().lower()
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    else:
+        host = host.rsplit(":", 1)[0] if ":" in host else host
+    host = host.rstrip(".")
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    extra = [h.strip().lower() for h in os.environ.get("RESONEXUZ_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    return ("." not in host or host.endswith((".local", ".localhost", ".lan", ".home.arpa"))
+            or host in (bind_host.lower(), socket.gethostname().lower(), *extra))
 
 
 def _clamp(val: Any, lo: float, hi: float, default: float) -> float:
@@ -61,7 +90,8 @@ def _validate_level(dflt: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]
     out["color_role"] = cr if cr in ("base", "opp1", "opp2") else out["color_role"]
 
     pts = []
-    for p in (raw.get("custom_points") or [])[:400]:
+    raw_pts = raw.get("custom_points")
+    for p in raw_pts[:400] if isinstance(raw_pts, list) else []:
         if isinstance(p, (list, tuple)) and len(p) >= 2:
             pts.append([round(_clamp(p[0], 0.0, 1.0, 0.0), 4), round(_clamp(p[1], -1.0, 1.0, 0.0), 4)])
     out["custom_points"] = pts
@@ -150,15 +180,28 @@ def save_state(payload: dict[str, Any], cfg_path: Path, shapes_path: Path) -> tu
 
 def make_server(host: str, port: int, cfg_path: Path, shapes_path: Path) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15  # una conexión a medias no retiene su hilo para siempre
+
+        def _host_ok(self) -> bool:
+            if _host_allowed(self.headers.get("Host"), host):
+                return True
+            self.close_connection = True
+            self._send(403, "nombre de servidor no permitido (RESONEXUZ_ALLOWED_HOSTS)".encode(), "text/plain; charset=utf-8")
+            return False
+
         def _send(self, code: int, body: bytes, ctype: str) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self) -> None:
+            if not self._host_ok():
+                return
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
                 self._send(200, WEB_HTML.read_bytes(), "text/html; charset=utf-8")
@@ -168,6 +211,8 @@ def make_server(host: str, port: int, cfg_path: Path, shapes_path: Path) -> Thre
                 self._send(404, b"no encontrado", "text/plain")
 
         def do_POST(self) -> None:
+            if not self._host_ok():
+                return
             path = self.path.split("?", 1)[0]
             if self.headers.get("X-ResoNexuz") != "1":
                 self._send(403, b"cabecera requerida", "text/plain")
@@ -176,10 +221,18 @@ def make_server(host: str, port: int, cfg_path: Path, shapes_path: Path) -> Thre
                 self._send(404, b"no encontrado", "text/plain")
                 return
             try:
-                length = min(int(self.headers.get("Content-Length") or 0), 131072)
-                payload = json.loads(self.rfile.read(length) or b"{}")
+                length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                payload = {}
+                length = -1
+            if not 0 <= length <= MAX_BODY:
+                self.close_connection = True
+                self._send(413 if length > MAX_BODY else 400, "tamaño de datos no válido".encode(), "text/plain; charset=utf-8")
+                return
+            try:
+                payload = json.loads(self.rfile.read(length))
+            except (ValueError, RecursionError):
+                self._send(400, "JSON no válido; no se guardó nada".encode(), "text/plain; charset=utf-8")
+                return
             ok, msg = save_state(payload, cfg_path, shapes_path)
             self._send(200, json.dumps({"ok": ok, "mensaje": msg}, ensure_ascii=False).encode(), "application/json")
 
@@ -199,7 +252,14 @@ def start_ui_background(host: str = "127.0.0.1", port: int = 8765,
 
 def serve_ui(host: str = "127.0.0.1", port: int = 8765,
              cfg_path: Path | None = None, shapes_path: Path | None = None, open_browser: bool = True) -> int:
-    srv = make_server(host, port, cfg_path or default_config_path(), shapes_path or default_shapes_path())
+    try:
+        srv = make_server(host, port, cfg_path or default_config_path(), shapes_path or default_shapes_path())
+    except OSError as exc:
+        print(f"[resonexuz] No se pudo abrir el configurador en {host}:{port} ({exc}).", file=sys.stderr)
+        return 1
+    if threading.current_thread() is threading.main_thread():
+        # Como proceso 1 de un contenedor, SIGTERM se ignora si nadie lo atiende («docker stop» tardaba 10 s).
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
     url = f"http://{host}:{srv.server_address[1]}/"
     print(f"[resonexuz] Configurador web en {url} (Ctrl+C para salir)", flush=True)
     if open_browser:
@@ -209,6 +269,5 @@ def serve_ui(host: str = "127.0.0.1", port: int = 8765,
     except KeyboardInterrupt:
         pass
     finally:
-        srv.shutdown()
         srv.server_close()
     return 0
